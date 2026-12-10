@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import struct
 import uuid
@@ -110,6 +111,24 @@ class BlockStore:
                 os.fsync(self._file.fileno())
                 self._file.close()
 
+    def _reopen_if_replaced(self) -> None:
+        """若 store.dat 已被整理器原子替换（rename 切换），重新打开新 inode。
+
+        长生命周期进程（如跨整理等待余页的分批保存方）持有的旧 fd
+        仍指向被改名/删除的旧 inode；下一次操作前检测路径 inode 变化
+        并切换到新 store，使旧块号经调用方持久化的重映射继续可用。
+        调用方必须已持有 self._lock（RLock 可重入）。
+        """
+        try:
+            st_path = os.stat(self.path)
+            st_fd = os.fstat(self._file.fileno())
+        except OSError:
+            return
+        if (st_path.st_ino, st_path.st_dev) != (st_fd.st_ino, st_fd.st_dev):
+            with contextlib.suppress(OSError):
+                self._file.close()
+            self._file = open(self.path, "r+b", buffering=0)
+
     def __enter__(self) -> "BlockStore":
         return self
 
@@ -134,6 +153,7 @@ class BlockStore:
     def read_raw(self, bid: int) -> tuple[BlockHeader, bytes]:
         """读取一个块，校验 magic / 块号 / CRC32。"""
         with self._lock:
+            self._reopen_if_replaced()
             hdr = self._read_header(bid)
             self._file.seek(bid * PHYS + HEADER_SIZE)
             payload = self._file.read(hdr.payload_len)
@@ -152,6 +172,7 @@ class BlockStore:
         if len(payload) > PAYLOAD_SIZE:
             raise BlockError(f"负载超过 {PAYLOAD_SIZE} 字节")
         with self._lock:
+            self._reopen_if_replaced()
             self._file.seek(bid * PHYS)
             block = _pack_header(bid, kind, payload) + payload
             # 零填充到完整物理槽，保证紧密布局且大小可精确核算
@@ -167,6 +188,7 @@ class BlockStore:
         保证该操作的跨进程安全）。
         """
         with self._lock:
+            self._reopen_if_replaced()
             bid = self._pop_free()
             if bid is None:
                 bid = self.num_blocks()
@@ -175,8 +197,10 @@ class BlockStore:
 
     def num_blocks(self) -> int:
         """以文件实际大小为准计算下一块号；其他进程的截断/扩展即时可见。"""
-        self._file.flush()
-        return os.path.getsize(self.path) // PHYS
+        with self._lock:
+            self._reopen_if_replaced()
+            self._file.flush()
+            return os.path.getsize(self.path) // PHYS
 
     def file_size(self) -> int:
         return os.path.getsize(self.path)
@@ -332,5 +356,6 @@ class BlockStore:
 
     def fsync(self) -> None:
         with self._lock:
+            self._reopen_if_replaced()
             self._file.flush()
             os.fsync(self._file.fileno())

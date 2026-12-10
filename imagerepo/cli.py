@@ -15,6 +15,9 @@
   verify     REPO  VERSION                报告受损坏的逻辑页
   delete     REPO  VERSION                删除版本并回收无引用空间
   gc         REPO                         显式标记-清扫回收
+  compact    REPO [--status] [--fresh]    后台整理：搬移存活块并收缩 store.dat
+             [--pause-after N --ready-file F --gate-file G]
+  batch      begin|add|commit|abort ...   分批保存会话（两批交页，发布一个版本）
   size       REPO                         打印 store.dat 字节大小
 """
 
@@ -28,7 +31,9 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from imagerepo.blockstore import BlockError, CorruptionError  # noqa: E402
+from imagerepo.compaction import CompactionBusy  # noqa: E402
 from imagerepo.repository import (  # noqa: E402
+    BatchSession,
     Conflict,
     Repository,
     VersionError,
@@ -92,6 +97,37 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("gc", help="显式 GC")
     s.add_argument("repo")
+
+    s = sub.add_parser("compact", help="后台整理：搬移存活块、紧凑 store 并归还空间")
+    s.add_argument("repo")
+    s.add_argument("--status", action="store_true", help="只打印整理状态")
+    s.add_argument("--fresh", action="store_true",
+                   help="忽略已有搬移进度，重新整理（默认断点续跑）")
+    s.add_argument("--pause-after", type=int, default=None,
+                   help="测试用：搬移 N 块后进入暂停门禁")
+    s.add_argument("--ready-file", default=None,
+                   help="测试用：暂停后写入该文件作为就绪通知")
+    s.add_argument("--gate-file", default=None,
+                   help="测试用：等待该文件出现后继续（默认 compact/continue.gate）")
+
+    b = sub.add_parser("batch", help="分批保存会话（两批交页，最终发布一个版本）")
+    bs = b.add_subparsers(dest="batch_cmd", required=True)
+    bb = bs.add_parser("begin", help="在指定输入版本上开启分批会话")
+    bb.add_argument("repo")
+    bb.add_argument("version")
+    ba = bs.add_parser("add", help="提交一批页（返回落盘回执）")
+    ba.add_argument("repo")
+    ba.add_argument("sid")
+    ba.add_argument("--pages", nargs="+", type=_page_spec, required=True,
+                    help="页号=页内容文件，可多个")
+    ba.add_argument("--note", default="")
+    bc = bs.add_parser("commit", help="合并全部批次并发布完整新版本")
+    bc.add_argument("repo")
+    bc.add_argument("sid")
+    bc.add_argument("--note", default="")
+    bx = bs.add_parser("abort", help="放弃分批会话")
+    bx.add_argument("repo")
+    bx.add_argument("sid")
 
     s = sub.add_parser("size", help="查看存储文件大小")
     s.add_argument("repo")
@@ -187,6 +223,55 @@ def main(argv: list[str] | None = None) -> int:
                       f"（{result['reclaimed_bytes']} 字节）")
                 return 0
 
+            if args.cmd == "compact":
+                if args.status:
+                    import json
+                    print(json.dumps(repo.compact_status(),
+                                     ensure_ascii=False, sort_keys=True))
+                    return 0
+                result = repo.compact(
+                    resume=False if args.fresh else None,
+                    pause_after=args.pause_after,
+                    ready_file=args.ready_file,
+                    gate_file=args.gate_file)
+                print(f"整理完成：紧凑搬移存活块 {result.get('blocks')} 个，"
+                      f"store.dat 逻辑大小 {repo.store_size()} 字节")
+                return 0
+
+            if args.cmd == "batch":
+                if args.batch_cmd == "begin":
+                    sess = repo.begin_batch_save(args.version)
+                    print(f"sid={sess.sid}")
+                    print(f"session={sess.session_path}")
+                    return 0
+                if args.batch_cmd == "add":
+                    sess = BatchSession.open_existing(repo, args.sid)
+                    changes = {}
+                    for page, path in args.pages:
+                        with open(path, "rb") as fh:
+                            changes[page] = fh.read()
+                    receipt = sess.submit(changes, note=args.note)
+                    import json
+                    print(json.dumps(
+                        {"session": receipt["session"],
+                         "batch": receipt["batch"],
+                         "durable": receipt["durable"],
+                         "pages": {str(p): b for p, b in receipt["pages"].items()},
+                         "blocks": receipt["blocks"],
+                         "bytes": receipt["bytes"]},
+                        ensure_ascii=False, sort_keys=True))
+                    return 0
+                if args.batch_cmd == "commit":
+                    sess = BatchSession.open_existing(repo, args.sid)
+                    name = sess.commit(note=args.note)
+                    print(f"分批保存已发布完整新版本: {name}")
+                    return 0
+                if args.batch_cmd == "abort":
+                    sess = BatchSession.open_existing(repo, args.sid)
+                    sess.abort()
+                    print(f"已放弃分批会话: {args.sid}")
+                    return 0
+
     except Conflict as exc:
         print(str(exc), file=sys.stderr)
         for page, off, ba, bb in exc.conflicts:
@@ -197,7 +282,7 @@ def main(argv: list[str] | None = None) -> int:
         pages = ", ".join(str(p) for p in sorted(exc.pages)) or "未知"
         print(f"内容损坏（逻辑页 {pages}）: {exc}", file=sys.stderr)
         return 4
-    except (VersionError, BlockError, FileNotFoundError) as exc:
+    except (VersionError, BlockError, CompactionBusy, FileNotFoundError) as exc:
         print(f"错误: {exc}", file=sys.stderr)
         return 1
     return 0

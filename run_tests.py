@@ -29,6 +29,7 @@ from imagerepo.repository import (  # noqa: E402
     Repository,
     VersionError,
 )
+import test_compaction  # noqa: E402  第 7 段：分批保存 + 后台整理场景
 
 TIME_BUDGET = 80.0
 BASELINE_SIZE = 256 * 1024 * 1024
@@ -502,6 +503,10 @@ def main() -> int:
         test_crash(work)
         test_concurrent_delete(work)
         test_large_scale(work)
+        section("7. 分批保存 + 后台整理（32MiB 基线 / 八个 4MiB 分支 / "
+                "暂停并发 / SIGKILL 续跑 / 终态 ≤36MiB）")
+        test_compaction.scenario(work, check)
+        test_compaction.run_commit_swap_recovery(work, check)
     except Exception:
         import traceback
         traceback.print_exc()
