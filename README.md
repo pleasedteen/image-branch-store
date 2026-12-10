@@ -12,9 +12,12 @@ imagerepo/
   blockstore.py  带 CRC32 校验的块存储（store.dat，4128B 物理块）
   pagetree.py    COW 页树：逻辑页号 -> 数据块（读单页只需 O(树高) 次读）
   repository.py  仓库门面：版本/作业租约/保存/合版/恢复/GC/损坏报告
+  backup.py      本地增量备份：只读全量容器 + 顺序自校验增量 + 任意时点恢复
   cli.py         命令行入口（也可 python -m imagerepo.cli）
 mirrorctl        bash 便捷入口
-run_tests.py     端到端测试（含 256 MiB 夹具与 4 MiB 增长上限校验）
+run_tests.py         端到端测试（含 256 MiB 夹具与 4 MiB 增长上限校验）
+run_backup_tests.py  增量备份端到端测试（任意时点恢复/删名重用/延迟提交/
+                     末笔残缺/16MiB×16 操作×64 页的 2MiB 增量预算）
 ```
 
 ## 环境要求
@@ -33,6 +36,12 @@ python3 -I run_tests.py
 完整恢复、损坏/崩溃/并发删除等场景）。脚本内部以 80 秒为硬预算，超预算
 会判失败；全部通过时退出码为 0，每项检查打印 `[PASS]`/`[FAIL]`，结尾
 给出汇总和总耗时。
+
+增量备份另有独立端到端测试（约 4 秒，189 项检查）：
+
+```bash
+python3 -I run_backup_tests.py
+```
 
 ## 快速上手
 
@@ -86,6 +95,109 @@ with Repository.open("./repo") as repo:
     except Conflict as e:
         print(e.conflicts)                      # [(页, 偏移, A, B), ...]
 ```
+
+## 本地增量备份（只读全量 + 顺序增量 + 任意时点恢复）
+
+备份集是一个独立目录，与原仓可以不在同一处（可拷贝到其他介质/机器）：
+
+```
+backup_dir/
+  backup.json        备份集元信息（set_id、创建时间、文件名约定）
+  full.imrb          只读全量备份容器（chmod 0444）：创建时刻 store.dat
+                     逐字节镜像 + catalog 原始字节 + 元信息，带 CRC32
+  increments/
+    000001.imbi      第 1 笔成功操作的增量（自校验容器）
+    000002.imbi      第 2 笔 …… 文件名序号即顺序，记录内也带 seq
+```
+
+### 标准工作流
+
+```bash
+# 1. 仓库导入基线后，创建一份只读全量备份，并把该备份集登记为仓库的
+#    增量目标（在仓库目录写 backup-target.json 指针）。
+./mirrorctl backup-full ./repo ./bset --note "16MiB baseline"
+#    等价写法：./mirrorctl backup create ./repo ./bset
+#    只想要全量、不要自动增量：加 --no-attach
+
+# 2. 此后每一次成功的 save / merge / delete（无论走 CLI 子进程还是
+#    库 API 的 Repository.open）都会在全局 LOCK 临界区内自动追加一笔
+#    顺序增量；操作失败/冲突/损坏/发布前崩溃都不会产生增量。
+./mirrorctl save   ./repo v1 --pages 3=page3.bin
+./mirrorctl merge  ./repo v2 v3
+./mirrorctl delete ./repo v2
+
+# 3. 查看备份集：每笔增量的序号/类型/大小/块数与完整性，以及增量合计
+./mirrorctl backup-list ./bset
+./mirrorctl backup-size  ./bset          # 首行打印增量合计字节数
+
+# 4. 原仓丢失（或要回到历史任一点）时，仅凭 full.imrb + increments/
+#    恢复出一个全新的、可直接使用的仓库：
+./mirrorctl backup-restore ./bset ./repo-recovered
+./mirrorctl restore        ./repo-recovered v14 ./v14.img
+#    恢复到第 N 笔操作成功结束时的状态：
+./mirrorctl backup-restore ./bset ./repo-at-8 --upto 8
+```
+
+`backup-restore` 默认应用**最后一笔完整增量**。如果最后一笔增量只收到
+一部分（文件被截断、TLV 越界或 CRC32 不符），会自动跳过该笔并恢复到
+上一笔完整操作结束的状态，退出码仍为 0，报告中给出被跳过的文件与原因；
+随后可在恢复出的仓库上直接 `save` 继续保存（恢复仓是独立普通仓库，不依赖
+原仓、也不回写旧备份集）。显式 `--upto N` 而第 N 笔不完整时则以退出码 1
+报错，避免静默回到错误时点。
+
+也可以使用等价的分组命令：`./mirrorctl backup full|attach|list|size|restore ...`，
+以及把已存在的备份集挂到另一个仓库：`./mirrorctl backup-attach ./repo ./bset`。
+
+### 为什么版本名与镜像字节都能与当时一致
+
+- 全量容器逐字节保存创建时刻的 `store.dat`（物理块号布局不变）与
+  `catalog`；每笔增量只记录**该次操作实际写入的块**（数据块、COW 树
+  节点、新版本清单；删除操作还包括 GC 覆写的内部块），按源仓物理块号
+  `bid` 索引（同一 bid 一次操作内多次写以最后写入为准），并附操作结束时
+  `catalog` 的**原始字节**。
+- 恢复时把全量 `store.dat` 复制到新仓，按序号在**相同 bid** 上重放增量块，
+  最后写入目标检查点的 catalog。树内 u64 指针、清单头部的 `root/depth/
+  parent_bid`、清单 JSON 里的版本名/`created`/`note`/`parent`/
+  `merged_with` 全部按块原样复现，因此：
+  - 删除版本后 `_next_name` 重用的原名（例如删到只剩 v1 后再次保存又得到
+    `v2`）会被该检查点的 catalog 快照精确还原，且新老同名版本是不同清单块；
+  - 先前选中旧版本、在删除与改名之后才提交的作业，其发布名按提交时刻的
+    catalog 分配（可能是 `v3`），清单的 `parent` 名字仍写着旧名、
+    `parent_bid` 仍指向旧清单块——恢复后这层"同名旧身份"的父链与字节
+    同样完整可验。
+- 重放不依赖原仓、不依赖 `store.dat.free`/`pins/` 等运行时态；恢复仓首次
+  打开即可列版本、读页、恢复镜像、保存与 GC。
+
+### 增量体积预算
+
+增量只承载变更块负载（每块 ≤4096 B）加很小的帧/元数据开销，不含基线
+本体。对 **16 MiB 基线（4096 页）、最多 16 次操作、累计改动 ≤64 个
+4 KiB 页**的负载，`run_backup_tests.py` 的实测峰值为约 **0.32 MiB**
+（16 笔增量合计 327 508 B），任一操作完成后都远低于 **2 MiB** 上限；
+测试在每一步都断言合计 ≤ 2 MiB，并在 16 个检查点逐一比对版本名、
+元数据与全部版本的镜像摘要，终态 v14 再做一次 16 MiB 逐字节比对。
+
+库 API 同样可用：
+
+```python
+from imagerepo import Repository, BackupSet, create_full_backup, restore_backup
+
+bset = create_full_backup("./repo", "./bset", note="base")
+# 方式 A：创建全量时已登记指针，之后 Repository.open("./repo") 的所有
+# save/merge/delete 自动写增量（CLI 子进程同样生效）。
+# 方式 B：不登记指针，用捕获上下文显式包裹一次操作：
+with Repository.open("./repo") as repo:
+    with repo.backup_capture("save", note="x") as cap:
+        with repo.start_job("v1") as job:
+            name = job.save({3: page_bytes})
+        cap.info["result"] = name
+report = restore_backup("./bset", "./repo-recovered", upto=8)
+print(report.applied_seqs, report.partial_path, report.versions)
+```
+
+备份制品格式为 `MAGIC + TLV 段（元信息/catalog/块流）+ CRC32`，
+每笔增量独立可校验；手工截断或损坏最后一笔不会影响前面任何完整增量的
+恢复。
 
 ## 设计要点（与需求的对应关系）
 
@@ -143,12 +255,25 @@ with Repository.open("./repo") as repo:
 块成为孤儿。重开仓库只看到完整发布的版本，孤儿块在下次 GC 时回收
 （测试用 `--crash-before-publish` 注入 SIGKILL 验证）。
 
+### 本地增量备份
+
+- `imagerepo/backup.py` 定义自校验容器：全量 `full.imrb` 是创建时刻
+  `store.dat` + `catalog` 的逐字节快照并置只读；每笔成功操作产出一个
+  `increments/NNNNNN.imbi`，内含本次实际写入的块（按源 bid）与操作后
+  catalog 原始字节，末尾 CRC32。
+- 块写入观察器挂在 `BlockStore.write_raw` 上（未安装时零开销），捕获
+  会话在 save/merge/delete 的全局 LOCK 临界区内安装、在操作成功提交后
+  落盘增量；冲突、损坏、发布前 SIGKILL 都不会留下增量。
+- 恢复采用"全量块镜像 + 同 bid 顺序重放 + 检查点 catalog"，不做块号
+  重映射，因此父子清单指针、删名重用、旧作业延迟提交等歧义历史都能
+  精确复现；末笔增量截断/CRC 失败时扫描在该笔停止，恢复到最后完整点。
+
 ## 退出码约定
 
 | 退出码 | 含义 |
 | --- | --- |
-| 0 | 成功 |
-| 1 | 用法/版本/存储通用错误 |
+| 0 | 成功（含 backup-restore 跳过残缺末笔、回退到上一完整点） |
+| 1 | 用法/版本/存储/备份通用错误（如 `--upto N` 的第 N 笔不完整） |
 | 2 | verify 发现受损页 |
 | 3 | 合版冲突（整次未发布） |
 | 4 | 内容损坏（错误信息含受影响逻辑页） |
@@ -156,5 +281,7 @@ with Repository.open("./repo") as repo:
 ## 运行与数据边界
 
 测试与运行只使用本地目录下的嵌入式文件存储（`store.dat`、`catalog`、
-`LOCK`、`pins/`），不监听端口、不发起任何网络请求；夹具由带种子的
-确定性 PRNG 在本地生成。
+`LOCK`、`pins/`，以及启用备份后仓库内的 `backup-target.json` 指针）和
+独立的本地备份集目录（`full.imrb`、`backup.json`、`increments/`），
+不监听端口、不发起任何网络请求；夹具由带种子的确定性 PRNG 在本地生成。
+备份与恢复全部在本地完成，备份集可自行拷贝到其他目录或介质。

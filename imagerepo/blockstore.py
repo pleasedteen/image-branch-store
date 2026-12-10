@@ -80,6 +80,9 @@ class BlockStore:
         # 块号不做进程内缓存，统一以文件 EOF 为权威（见 num_blocks）。
         from threading import RLock
         self._lock = RLock()
+        # 可选写观察器：backup.CaptureSession.observe，签名 (bid, kind, payload)。
+        # 仅在增量备份捕获操作期间安装；为 None 时写路径零额外开销。
+        self.observer = None
 
     # ---------- 生命周期 ----------
 
@@ -158,6 +161,8 @@ class BlockStore:
             block += b"\x00" * (PHYS - len(block))
             self._file.write(block)
             # 写后读校验交给调用方按需进行；fsync 在发布点统一做
+            if self.observer is not None:
+                self.observer(bid, kind, payload)
 
     def alloc(self, kind: int, payload: bytes) -> int:
         """分配并写入一个块，优先复用空闲块。

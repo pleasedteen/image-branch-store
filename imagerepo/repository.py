@@ -27,6 +27,7 @@ import time
 import uuid
 
 from . import pagetree
+from . import backup as backup_mod
 from .blockstore import (
     KIND_DATA,
     KIND_MANIFEST,
@@ -39,6 +40,7 @@ PAGE_SIZE = 4096
 CATALOG = "catalog"
 LOCK_NAME = "LOCK"
 PIN_DIR = "pins"
+BACKUP_TARGET = backup_mod.TARGET_FILE
 
 _MANIFEST_HEAD = struct.Struct(">8Q")
 
@@ -91,6 +93,11 @@ class Repository:
         self.bs = BlockStore.open(self.dir)
         self._lock_fh = open(os.path.join(self.dir, LOCK_NAME), "a+b")
         self._recover_leftovers()
+        # 已登记的增量备份集（backup-target.json 指向）；None 表示本次打开
+        # 不自动记录增量。备份登记缺失/失效绝不影响仓库本体打开。
+        self._backup_set: backup_mod.BackupSet | None = None
+        self.backup_attach_error: str | None = None
+        self._autoload_backup_target()
 
     # ---------- 创建/打开/关闭 ----------
 
@@ -149,6 +156,131 @@ class Repository:
             if not _lease_live(path):
                 with contextlib.suppress(OSError):
                     os.unlink(path)
+
+    # ---------- 本地增量备份 ----------
+
+    def _autoload_backup_target(self) -> None:
+        """重开仓库时若存在 backup-target.json，则自动挂接备份集，
+        使随后任何进程的 save/merge/delete 都顺序追加增量。"""
+        pointer = backup_mod.read_target_pointer(self.dir)
+        if not pointer:
+            return
+        bdir = pointer.get("backup_dir")
+        if not bdir or not os.path.isdir(bdir):
+            self.backup_attach_error = f"备份目录不可用: {bdir}"
+            return
+        try:
+            self._backup_set = backup_mod.BackupSet.open(bdir)
+        except backup_mod.BackupError as exc:
+            self.backup_attach_error = str(exc)
+            self._backup_set = None
+
+    def attach_backup(self, backup_dir: str, *, persist: bool = True
+                      ) -> backup_mod.BackupSet:
+        """挂接一个已存在的备份集（须已含 full.imrb）。
+
+        挂接后本仓库实例上的每次成功 save/merge/delete 都会自动追加一笔
+        顺序增量；``persist=True`` 时在仓库目录写 backup-target.json，
+        使后续新开的进程也自动挂接。
+        """
+        bset = backup_mod.BackupSet.open(backup_dir)
+        self._backup_set = bset
+        self.backup_attach_error = None
+        if persist:
+            backup_mod.write_target_pointer(self.dir, bset.dir,
+                                           bset.info.get("set_id", ""))
+        return bset
+
+    def detach_backup(self, *, remove_pointer: bool = True) -> None:
+        """取消自动增量记录（不删除任何已生成的备份资料）。"""
+        self._backup_set = None
+        if remove_pointer:
+            with contextlib.suppress(OSError):
+                os.unlink(os.path.join(self.dir, BACKUP_TARGET))
+
+    def backup_full(self, backup_dir: str, *, note: str = "",
+                    attach: bool = True) -> backup_mod.BackupSet:
+        """创建只读全量备份；默认同时把该备份集登记为本仓的增量目标。
+
+        ``attach=False`` 时只创建全量快照，不写指针、不挂接当前实例。
+        """
+        return backup_mod.BackupSet.create_full(
+            self, backup_dir, note=note, register=attach)
+
+    @contextlib.contextmanager
+    def backup_capture(self, kind: str,
+                       backup_set: "backup_mod.BackupSet | None" = None,
+                       **info):
+        """捕获一次操作的全部块写入并在成功退出时追加增量。
+
+        - 传 ``backup_set`` 时显式写入该备份集（无论仓库是否已挂接）；
+        - 否则使用仓库已挂接的备份集（save/merge/delete 内部自动调用）；
+        - 没有可用备份集时为空操作，不产生任何开销。
+
+        用法::
+
+            with repo.backup_capture("save", note="x") as cap:
+                ... 写块 / 发布 ...
+                cap.info["result"] = name
+        """
+        bset = backup_set or self._backup_set
+        if bset is None:
+            yield None
+            return
+        session = backup_mod.CaptureSession(kind, info)
+        prev_observer = self.bs.observer
+        self.bs.observer = session.observe
+        try:
+            yield session
+        except BaseException:
+            # 操作失败/冲突/损坏/SIGKILL 之外的异常：不产生增量
+            self.bs.observer = prev_observer
+            raise
+        else:
+            self.bs.observer = prev_observer
+            bset.append_increment(self, session)
+
+    def backup_info(self) -> dict | None:
+        """返回当前挂接备份集的状态（未挂接返回 None）。"""
+        if self._backup_set is None:
+            return None
+        bset = self._backup_set
+        return {
+            "backup_dir": bset.dir,
+            "increments": len(bset.increment_paths()),
+            "increment_bytes": bset.total_increment_bytes(),
+            "next_seq": bset.next_seq(),
+        }
+
+    def image_digest(self, version: str, algorithm: str = "sha256") -> str:
+        """流式计算某版本完整镜像（与 restore 同字节布局）的摘要，
+        便于不落地比对恢复前后的镜像字节。"""
+        import hashlib
+        with self._locked():
+            catalog = self._read_catalog()
+            m = self._manifest_of(version, catalog)
+            pin_path, pin_fh = self._make_lease(
+                "pin", struct.pack(">Q", m["bid"]))
+        try:
+            digest = hashlib.new(algorithm)
+            total = m["page_count"]
+            next_page = 0
+            for page, bid in pagetree.walk(self.bs, m["root"], m["depth"]):
+                if page > next_page:
+                    digest.update(b"\x00" * (page - next_page) * PAGE_SIZE)
+                _hdr, payload = self.bs.read_raw(bid)
+                digest.update(payload)
+                next_page = page + 1
+            while next_page < total:
+                length = min(PAGE_SIZE,
+                             m["payload_len"] - next_page * PAGE_SIZE)
+                digest.update(b"\x00" * max(length, 0))
+                next_page += 1
+            return digest.hexdigest()
+        finally:
+            pin_fh.close()
+            with contextlib.suppress(OSError):
+                os.unlink(pin_path)
 
     # ---------- catalog ----------
 
@@ -411,16 +543,21 @@ class Repository:
             catalog = self._read_catalog()
             if version not in catalog:
                 raise VersionError(f"版本不存在或已删除: {version}")
-            del catalog[version]
-            self._write_catalog(catalog)
-            self.bs.fsync()
-            result = {"deleted": version}
-            if run_gc:
-                count, blocks = self.bs.gc(self._gc_roots(catalog))
-                result["reclaimed_blocks"] = count
-                result["reclaimed_bytes"] = count * 4128
-                result["blocks"] = blocks
-            return result
+            with self.backup_capture("delete", target=version) as cap:
+                del catalog[version]
+                self._write_catalog(catalog)
+                self.bs.fsync()
+                result = {"deleted": version}
+                if run_gc:
+                    count, blocks = self.bs.gc(self._gc_roots(catalog))
+                    result["reclaimed_blocks"] = count
+                    result["reclaimed_bytes"] = count * 4128
+                    result["blocks"] = blocks
+                if cap is not None:
+                    cap.info["result"] = version
+                    cap.info["reclaimed_blocks"] = result.get(
+                        "reclaimed_blocks", 0)
+                return result
 
     def gc(self) -> dict:
         with self._locked():
@@ -497,17 +634,23 @@ class Job:
                 raise VersionError(
                     f"页 {page} 需要 {expected} 字节，收到 {len(data)}")
         with self.repo._locked():
-            page_bids: dict[int, int] = {}
-            for page, data in changes.items():
-                if not data.strip(b"\x00"):
-                    page_bids[page] = NULL      # 全零页 -> 空洞
-                else:
-                    page_bids[page] = self.store.alloc(KIND_DATA, data)
-            new_root = pagetree.update(self.store, m["root"], m["depth"],
-                                       page_bids)
-            if crash_before_publish:
-                os.kill(os.getpid(), signal.SIGKILL)
-            return self._publish(new_root, note, parent=m)
+            with self.repo.backup_capture(
+                    "save", note=note, base=m["name"],
+                    pages=sorted(changes)) as cap:
+                page_bids: dict[int, int] = {}
+                for page, data in changes.items():
+                    if not data.strip(b"\x00"):
+                        page_bids[page] = NULL      # 全零页 -> 空洞
+                    else:
+                        page_bids[page] = self.store.alloc(KIND_DATA, data)
+                new_root = pagetree.update(self.store, m["root"], m["depth"],
+                                           page_bids)
+                if crash_before_publish:
+                    os.kill(os.getpid(), signal.SIGKILL)
+                name = self._publish(new_root, note, parent=m)
+                if cap is not None:
+                    cap.info["result"] = name
+                return name
 
     # ---------- 三向合版 ----------
 
@@ -521,83 +664,91 @@ class Job:
         """
         repo = self.repo
         with repo._locked():
-            catalog = repo._read_catalog()
-            mb = repo._manifest_of(branch_b, catalog)
-            b_pin, b_fh = repo._make_lease(
-                "pin", struct.pack(">Q", mb["bid"]))
-            try:
-                ma = self.base
-                base = repo._find_base(ma, mb)
-                if (ma["page_count"] != mb["page_count"] or
-                        ma["payload_len"] != mb["payload_len"]):
-                    raise VersionError("两个分支镜像尺寸不一致，无法合版")
-                # 合版所需内容损坏 -> 报告并放弃发布
-                damaged: dict[int, str] = {}
-                damaged.update(pagetree.verify(repo.bs, ma["root"],
-                                               ma["depth"], ma["page_count"]))
-                damaged.update(pagetree.verify(repo.bs, mb["root"],
-                                               mb["depth"], mb["page_count"]))
-                if damaged:
-                    raise CorruptionError(
-                        "合版输入存在损坏页：" +
-                        ", ".join(map(str, sorted(damaged))),
-                        pages=set(damaged))
+            with repo.backup_capture(
+                    "merge", note=note, base=self.base["name"],
+                    branch=branch_b) as cap:
+                catalog = repo._read_catalog()
+                mb = repo._manifest_of(branch_b, catalog)
+                b_pin, b_fh = repo._make_lease(
+                    "pin", struct.pack(">Q", mb["bid"]))
+                try:
+                    ma = self.base
+                    base = repo._find_base(ma, mb)
+                    if (ma["page_count"] != mb["page_count"] or
+                            ma["payload_len"] != mb["payload_len"]):
+                        raise VersionError("两个分支镜像尺寸不一致，无法合版")
+                    # 合版所需内容损坏 -> 报告并放弃发布
+                    damaged: dict[int, str] = {}
+                    damaged.update(pagetree.verify(repo.bs, ma["root"],
+                                                   ma["depth"], ma["page_count"]))
+                    damaged.update(pagetree.verify(repo.bs, mb["root"],
+                                                   mb["depth"], mb["page_count"]))
+                    if damaged:
+                        raise CorruptionError(
+                            "合版输入存在损坏页：" +
+                            ", ".join(map(str, sorted(damaged))),
+                            pages=set(damaged))
 
-                def bytes_of(man: dict, page: int) -> bytes:
-                    return repo._page_bytes(man, page)
+                    def bytes_of(man: dict, page: int) -> bytes:
+                        return repo._page_bytes(man, page)
 
-                touched = set(p for p, _ in pagetree.walk(
-                    repo.bs, ma["root"], ma["depth"]))
-                touched.update(p for p, _ in pagetree.walk(
-                    repo.bs, mb["root"], mb["depth"]))
+                    touched = set(p for p, _ in pagetree.walk(
+                        repo.bs, ma["root"], ma["depth"]))
+                    touched.update(p for p, _ in pagetree.walk(
+                        repo.bs, mb["root"], mb["depth"]))
 
-                conflicts: list[tuple[int, int, int, int]] = []
-                new_pages: dict[int, bytes] = {}
-                for page in sorted(touched):
-                    a = bytes_of(ma, page)
-                    b = bytes_of(mb, page)
-                    if a == b:
-                        continue
-                    base_bytes = bytes_of(base, page)
-                    if a == base_bytes:
-                        final = b
-                    elif b == base_bytes:
-                        final = a
-                    else:
-                        final = bytearray(a)
-                        page_conflict = False
-                        for off, (ba, bb) in enumerate(zip(a, b)):
-                            if ba == bb:
-                                final[off] = ba
-                            elif ba == base_bytes[off]:
-                                final[off] = bb
-                            elif bb == base_bytes[off]:
-                                final[off] = ba
-                            else:
-                                conflicts.append((page, off, ba, bb))
-                                page_conflict = True
-                        if page_conflict:
+                    conflicts: list[tuple[int, int, int, int]] = []
+                    new_pages: dict[int, bytes] = {}
+                    for page in sorted(touched):
+                        a = bytes_of(ma, page)
+                        b = bytes_of(mb, page)
+                        if a == b:
                             continue
-                        final = bytes(final)
-                    if final != a:
-                        new_pages[page] = final
-                if conflicts:
-                    raise Conflict(conflicts)
+                        base_bytes = bytes_of(base, page)
+                        if a == base_bytes:
+                            final = b
+                        elif b == base_bytes:
+                            final = a
+                        else:
+                            final = bytearray(a)
+                            page_conflict = False
+                            for off, (ba, bb) in enumerate(zip(a, b)):
+                                if ba == bb:
+                                    final[off] = ba
+                                elif ba == base_bytes[off]:
+                                    final[off] = bb
+                                elif bb == base_bytes[off]:
+                                    final[off] = ba
+                                else:
+                                    conflicts.append((page, off, ba, bb))
+                                    page_conflict = True
+                            if page_conflict:
+                                continue
+                            final = bytes(final)
+                        if final != a:
+                            new_pages[page] = final
+                    if conflicts:
+                        raise Conflict(conflicts)
 
-                page_bids = {p: (NULL if not d.strip(b"\x00")
-                                 else self.store.alloc(KIND_DATA, d))
-                             for p, d in new_pages.items()}
-                new_root = pagetree.update(self.store, ma["root"],
-                                           ma["depth"], page_bids)
-                if crash_before_publish:
-                    os.kill(os.getpid(), signal.SIGKILL)
-                return self._publish(
-                    new_root, note or f"merge({ma['name']},{mb['name']})",
-                    parent=ma, extra={"merged_with": mb["name"]})
-            finally:
-                b_fh.close()
-                with contextlib.suppress(OSError):
-                    os.unlink(b_pin)
+                    page_bids = {p: (NULL if not d.strip(b"\x00")
+                                     else self.store.alloc(KIND_DATA, d))
+                                 for p, d in new_pages.items()}
+                    new_root = pagetree.update(self.store, ma["root"],
+                                               ma["depth"], page_bids)
+                    if crash_before_publish:
+                        os.kill(os.getpid(), signal.SIGKILL)
+                    published_note = note or f"merge({ma['name']},{mb['name']})"
+                    name = self._publish(
+                        new_root, published_note,
+                        parent=ma, extra={"merged_with": mb["name"]})
+                    if cap is not None:
+                        cap.info["result"] = name
+                        cap.info["merged_with"] = mb["name"]
+                    return name
+                finally:
+                    b_fh.close()
+                    with contextlib.suppress(OSError):
+                        os.unlink(b_pin)
 
     # ---------- 发布 ----------
 
